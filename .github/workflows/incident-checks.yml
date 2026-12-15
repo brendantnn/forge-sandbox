@@ -1,0 +1,50 @@
+name: Incident checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: incident-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Syntax and acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VERIFIER_IMAGE: python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    steps:
+      - name: Check out the exact candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Pull pinned verifier image
+        run: docker pull "$VERIFIER_IMAGE"
+      - name: Check Python syntax without importing the candidate
+        run: |
+          docker run --rm --pull=never --network=none --read-only \
+            --user 65534:65534 --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory=128m --cpus=1 --pids-limit=64 \
+            --mount "type=bind,source=$PWD/incidents.py,target=/candidate/incidents.py,readonly" \
+            "$VERIFIER_IMAGE" python -I -B -c \
+            'import ast; from pathlib import Path; ast.parse(Path("/candidate/incidents.py").read_text()); print("Python syntax OK")'
+      - name: Run eight independent acceptance tests
+        run: |
+          name="incident-check-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm --force "$name" >/dev/null 2>&1 || true' EXIT
+          timeout 40s docker run --rm --pull=never --name "$name" \
+            --network=none --read-only --user 65534:65534 \
+            --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory=128m --cpus=1 --pids-limit=64 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+            --mount "type=bind,source=$PWD/incidents.py,target=/candidate/incidents.py,readonly" \
+            --mount "type=bind,source=$PWD/tests/acceptance,target=/checks,readonly" \
+            "$VERIFIER_IMAGE" python -I -B /checks/check_incidents.py
